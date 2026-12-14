@@ -2,20 +2,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections import defaultdict
 
 from pydantic import BaseModel, ValidationError
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt, wait_fixed
 
 from app.db.models import Analysis, AnalysisStatus
 from app.schemas.analysis import AnalysisResult, FollowUpEmail
-from app.services.llm_client import LlmClient
+from app.services.llm_client import LlmClient, describe_provider_error
 from app.services.prompts import (
     build_email_prompt,
     build_extraction_prompt,
     build_json_repair_prompt,
 )
+
+logger = logging.getLogger(__name__)
+
+INTERRUPTED_MESSAGE = "Interrupted by a server restart"
 
 
 class JsonRepairRequiredError(ValueError):
@@ -197,14 +203,44 @@ async def run_analysis(
             await session.commit()
             await session.refresh(analysis)
             await publish_status(analysis.id, "Complete")
-        except Exception as exc:  # pragma: no cover - defensive guard for background task
+        except Exception as exc:
+            logger.exception("Analysis %s failed", analysis_id)
+            message = (
+                "The model kept returning invalid JSON."
+                if isinstance(exc, JsonRepairRequiredError)
+                else describe_provider_error(exc)
+            )
             await _update_analysis_status(
                 session,
                 analysis,
                 status=AnalysisStatus.ERROR,
                 message="Generation failed",
-                error_message=str(exc),
+                error_message=message,
             )
+
+
+async def fail_interrupted_analyses(session_factory: async_sessionmaker[AsyncSession]) -> int:
+    """Mark jobs that were running when the process stopped as failed.
+
+    Background tasks live in this process only. After a restart nothing will
+    ever finish a pending or processing job, and its SSE stream would wait
+    forever, so close them with a clear message instead.
+    """
+    async with session_factory() as session:
+        result = await session.execute(
+            update(Analysis)
+            .where(Analysis.status.in_([AnalysisStatus.PENDING, AnalysisStatus.PROCESSING]))
+            .values(
+                status=AnalysisStatus.ERROR,
+                status_message="Generation failed",
+                error_message=INTERRUPTED_MESSAGE,
+            )
+        )
+        await session.commit()
+    count = int(getattr(result, "rowcount", 0) or 0)
+    if count:
+        logger.warning("Marked %d interrupted analyses as failed", count)
+    return count
 
 
 async def generate_follow_up_email(

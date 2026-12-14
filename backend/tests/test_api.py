@@ -303,3 +303,69 @@ def test_upload_analysis_rejects_token_limit(client: TestClient, mocker) -> None
 
     assert response.status_code == 400
     assert "too large" in response.json()["detail"]
+
+def test_analyze_rejects_provider_outside_allowlist(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/analyze",
+        json={"raw_text": "transcript", "base_url": "http://169.254.169.254/latest"},
+    )
+    assert response.status_code == 400
+    assert client.get("/api/v1/analyses").json() == []
+
+
+def test_upload_rejects_provider_outside_allowlist(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/analyze/upload",
+        data={"base_url": "http://backend:8000"},
+        files={"file": ("notes.txt", b"hello", "text/plain")},
+    )
+    assert response.status_code == 400
+
+
+def test_upload_rejects_file_over_size_limit(client: TestClient, monkeypatch) -> None:
+    monkeypatch.setenv("MAX_UPLOAD_MB", "1")
+    response = client.post(
+        "/api/v1/analyze/upload",
+        data={"base_url": "http://localhost:11434/v1"},
+        files={"file": ("notes.txt", b"x" * (1024 * 1024 + 1), "text/plain")},
+    )
+    assert response.status_code == 413
+    assert client.get("/api/v1/analyses").json() == []
+
+
+def test_generate_email_rejects_provider_outside_allowlist(client: TestClient) -> None:
+    response = client.post(
+        "/api/v1/generate-email",
+        json={"analysis_id": "any", "base_url": "http://10.0.0.1/v1"},
+    )
+    assert response.status_code == 400
+
+
+def test_interrupted_analyses_are_failed_on_startup(session_factory) -> None:
+    from app.services.pipeline import INTERRUPTED_MESSAGE, fail_interrupted_analyses
+
+    async def scenario() -> dict[str, tuple[AnalysisStatus, str | None]]:
+        async with session_factory() as session:
+            session.add_all(
+                [
+                    Analysis(id="running", raw_text="a", status=AnalysisStatus.PROCESSING),
+                    Analysis(id="queued", raw_text="b", status=AnalysisStatus.PENDING),
+                    Analysis(id="finished", raw_text="c", status=AnalysisStatus.DONE),
+                ]
+            )
+            await session.commit()
+
+        assert await fail_interrupted_analyses(session_factory) == 2
+
+        async with session_factory() as session:
+            rows = {}
+            for analysis_id in ("running", "queued", "finished"):
+                row = await session.get(Analysis, analysis_id)
+                assert row is not None
+                rows[analysis_id] = (row.status, row.error_message)
+            return rows
+
+    rows = asyncio.run(scenario())
+    assert rows["running"] == (AnalysisStatus.ERROR, INTERRUPTED_MESSAGE)
+    assert rows["queued"] == (AnalysisStatus.ERROR, INTERRUPTED_MESSAGE)
+    assert rows["finished"][0] == AnalysisStatus.DONE

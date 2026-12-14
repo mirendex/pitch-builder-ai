@@ -10,12 +10,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.analyze import router as analyze_router
 from app.api.v1.generate import router as generate_router
 from app.api.v1.models import router as models_router
-from app.db.session import init_db
+from app.db.session import AsyncSessionLocal, init_db
+from app.services.pipeline import fail_interrupted_analyses
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     await init_db()
+    await fail_interrupted_analyses(AsyncSessionLocal)
     yield
 
 

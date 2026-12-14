@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import AsyncGenerator
 from typing import Annotated
 
@@ -24,6 +25,7 @@ from app.db.session import AsyncSessionLocal, get_session
 from app.schemas.analysis import DEFAULT_MODEL, AnalysisDetail, AnalysisListItem, AnalyzeRequest
 from app.services.parsers import UnsupportedFileTypeError, detect_and_parse
 from app.services.pipeline import create_status_channel, remove_status_channel, run_analysis
+from app.services.provider_policy import ProviderNotAllowedError, resolve_base_url
 from app.services.token_counter import TokenLimitExceededError, check_within_limit
 
 router = APIRouter(prefix="/api/v1", tags=["analysis"])
@@ -33,6 +35,33 @@ UploadFileField = Annotated[UploadFile, File(...)]
 BaseUrlField = Annotated[str, Form(...)]
 ModelField = Annotated[str, Form()]
 ApiKeyField = Annotated[str | None, Form()]
+
+_READ_CHUNK = 1024 * 1024
+
+
+def max_upload_bytes() -> int:
+    return int(float(os.getenv("MAX_UPLOAD_MB", "10")) * 1024 * 1024)
+
+
+def _check_base_url(base_url: str) -> None:
+    try:
+        resolve_base_url(base_url)
+    except ProviderNotAllowedError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+async def _read_limited(file: UploadFile) -> bytes:
+    """Read the upload in chunks and stop as soon as it passes the limit."""
+    limit = max_upload_bytes()
+    data = bytearray()
+    while chunk := await file.read(_READ_CHUNK):
+        data.extend(chunk)
+        if len(data) > limit:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"File is too large. The limit is {limit // (1024 * 1024)} MB.",
+            )
+    return bytes(data)
 
 
 async def _serialize_analysis(analysis: Analysis) -> AnalysisDetail:
@@ -96,6 +125,7 @@ async def create_analysis(
 ) -> dict[str, str]:
     if payload is None or not payload.raw_text:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="raw_text is required.")
+    _check_base_url(payload.base_url)
 
     try:
         check_within_limit(payload.raw_text, payload.model)
@@ -134,7 +164,8 @@ async def upload_analysis(
     model: ModelField = DEFAULT_MODEL,
     api_key: ApiKeyField = None,
 ) -> dict[str, str]:
-    file_bytes = await file.read()
+    _check_base_url(base_url)
+    file_bytes = await _read_limited(file)
     try:
         raw_text = detect_and_parse(file.filename or "upload.txt", file_bytes)
         check_within_limit(raw_text, model)
