@@ -26,7 +26,7 @@ This service accepts raw sales inputs, converts them into a validated sales brie
 - Tenacity
 - `sse-starlette`
 - `tiktoken`
-- `PyPDF2`, `python-docx`, `pandas`
+- `pypdf`, `python-docx`, `pandas`
 
 ## Project structure
 
@@ -45,6 +45,7 @@ backend/
 |   |   |-- llm_client.py   HTTP client for chat completion APIs
 |   |   |-- parsers.py      Text, CSV, DOCX, PDF ingestion
 |   |   |-- pipeline.py     Status updates, retries, JSON repair loop
+|   |   |-- provider_policy.py Provider URL allowlist
 |   |   |-- prompts.py      Extraction, repair, and email prompts
 |   |   `-- token_counter.py Token estimation and input guardrails
 |   `-- main.py             App bootstrap, CORS, router registration, health check
@@ -67,7 +68,7 @@ Uploaded files are parsed by extension:
 
 - `.txt` -> UTF-8 text decode
 - `.docx` -> paragraph extraction via `python-docx`
-- `.pdf` -> page text extraction via `PyPDF2`
+- `.pdf` -> page text extraction via `pypdf`
 - `.csv` -> conversion into a markdown-style table via `pandas`
 
 ### 2. Guardrails
@@ -77,6 +78,8 @@ Before the model call, the backend estimates token usage with `tiktoken`.
 - Default token ceiling: `128000`
 - Unknown model names fall back to `cl100k_base` encoding
 - Oversized inputs fail fast with HTTP `400`
+- Uploads are read in chunks and stop at `MAX_UPLOAD_MB` (default 10) with HTTP `413`
+- The provider base URL must be on the allowlist (`LLM_ALLOWED_BASE_URLS`), otherwise HTTP `400`
 
 ### 3. Structured extraction
 
@@ -102,6 +105,8 @@ If the model returns malformed JSON or violates the schema, the pipeline:
 
 This logic is shared between analysis generation and follow-up email generation.
 
+Separately, `LlmClient` retries rate limits (429), 5xx responses and connection errors up to 3 times with exponential backoff. A 401 or 403 is not retried.
+
 ### 5. Status streaming
 
 During analysis, the backend publishes user-visible status messages such as:
@@ -113,7 +118,9 @@ During analysis, the backend publishes user-visible status messages such as:
 - `Complete`
 - `Generation failed`
 
-These are pushed through in-memory async queues and exposed over SSE from `GET /api/v1/analyze/{analysis_id}/stream`.
+These are pushed through in-memory async queues and exposed over SSE from `GET /api/v1/analyze/{analysis_id}/stream`. The stream also polls the database every 15 seconds, so a client that missed a message still sees the final state.
+
+On startup, any job left in `pending` or `processing` by a previous process is marked as `error` with "Interrupted by a server restart".
 
 ### 6. Persistence
 
@@ -220,12 +227,18 @@ Supported environment variables:
 
 - `DATABASE_URL`
 - `CORS_ORIGINS`
+- `LLM_ALLOWED_BASE_URLS`: comma-separated provider base URLs the backend may call
+- `LLM_LOCALHOST_ALIAS`: host to use instead of `localhost` for provider calls (Docker: `host.docker.internal`)
+- `MAX_UPLOAD_MB`: upload size limit
 
 Defaults:
 
 ```text
 DATABASE_URL=sqlite+aiosqlite:///./data/app.db
 CORS_ORIGINS=http://localhost:3000
+LLM_ALLOWED_BASE_URLS=https://openrouter.ai/api/v1,http://localhost:11434/v1,http://127.0.0.1:11434/v1
+LLM_LOCALHOST_ALIAS=
+MAX_UPLOAD_MB=10
 ```
 
 Notes:
@@ -377,6 +390,8 @@ Response:
 Common failure cases:
 
 - Missing `raw_text` -> HTTP `400`
+- Provider base URL not on the allowlist -> HTTP `400`
+- Upload over `MAX_UPLOAD_MB` -> HTTP `413`
 - Unsupported file extension -> HTTP `400`
 - Token limit exceeded -> HTTP `400`
 - Missing or incomplete analysis for email generation -> HTTP `404`
@@ -386,7 +401,7 @@ Background analysis failures are persisted as:
 
 - status: `error`
 - status message: `Generation failed`
-- `error_message` populated with the exception text
+- `error_message` with a short, user-safe reason (rejected key, rate limit, unreachable provider, invalid JSON); the full exception goes to the server log
 
 ## Testing
 
@@ -410,6 +425,9 @@ The current test suite covers:
 - schema validation
 - parser behavior
 - follow-up generation recovery after invalid JSON
+- provider allowlist and the Docker localhost alias
+- HTTP retries on 429 and 5xx, no retry on a rejected key
+- upload size limit and recovery of jobs interrupted by a restart
 
 Optional quality checks:
 
@@ -423,6 +441,7 @@ mypy app
 Common backend changes usually land in these files:
 
 - add providers or request-shaping logic in `app/services/llm_client.py`
+- change which provider URLs are allowed in `app/services/provider_policy.py`
 - change extraction or email behavior in `app/services/prompts.py`
 - tune retries or status messages in `app/services/pipeline.py`
 - add new response fields in `app/schemas/analysis.py`
@@ -432,4 +451,4 @@ Common backend changes usually land in these files:
 
 - The service assumes an OpenAI-compatible `/chat/completions` endpoint.
 - Provider credentials are request-scoped rather than stored server-side.
-- SSE status channels are in-memory, which is fine for local/single-instance use but would need redesign for distributed deployment.
+- SSE status channels and background jobs are in-memory, which is fine for local/single-instance use. A distributed deployment would need a shared queue and pub/sub (for example Redis).

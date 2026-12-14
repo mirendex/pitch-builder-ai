@@ -12,6 +12,8 @@ The repository is organized as a monorepo with a Next.js frontend and a FastAPI 
 - Multi-format ingestion for pasted text and uploaded `.txt`, `.csv`, `.docx`, and `.pdf` files
 - Structured sales brief extraction with strict Pydantic schema validation
 - Self-repairing JSON pipeline that retries malformed model output with repair prompts
+- Retries with exponential backoff on provider rate limits (429) and 5xx errors
+- Provider allowlist on the server, so the per-request base URL cannot be used to reach internal hosts
 - Real-time status updates from the backend to the frontend via Server-Sent Events
 - Bring-your-own-key workflow for OpenRouter, plus local Ollama support for privacy-sensitive use cases
 - Searchable model picker fed by the provider's live model catalog, instead of a hardcoded model name
@@ -32,11 +34,17 @@ The backend does not trust raw model output. Analysis and follow-up generation b
 4. Sends a repair prompt back to the model with the invalid payload and validation error.
 5. Retries until a valid response is produced or the retry budget is exhausted.
 
-This keeps the API contract stable even when the model returns malformed or incomplete JSON.
+This keeps the API contract stable even when the model returns malformed or incomplete JSON. Transport problems are handled one level lower: the HTTP client retries 429, 5xx and connection errors with exponential backoff, and does not retry a rejected API key.
+
+### Provider allowlist
+
+The browser sends the provider base URL with each request. The backend only calls URLs listed in `LLM_ALLOWED_BASE_URLS` (by default OpenRouter and Ollama on localhost) and rejects anything else with HTTP 400. Without this check the endpoint would let anyone make the server fetch arbitrary URLs, including cloud metadata and internal services.
 
 ### Live status streaming
 
 The analysis workflow streams backend status messages to the UI over SSE. This gives users visibility into pipeline progress while long-running analysis jobs are executing in the background.
+
+Jobs run as in-process background tasks. If the server restarts mid-job, the job is marked as failed on the next startup ("Interrupted by a server restart"), so the UI never waits on a job that nothing will finish. A queue such as Redis or Celery would be the next step for multi-instance deployments.
 
 ### Privacy-friendly model configuration
 
@@ -120,6 +128,10 @@ Services:
 
 The Docker setup mounts backend data to `backend/data` so analyses persist across container restarts.
 
+The frontend image bakes `NEXT_PUBLIC_API_URL` in at build time (a build arg in `docker-compose.yml`), because Next.js inlines public variables during the build and the browser calls the API directly.
+
+To use Ollama running on your machine, keep `http://localhost:11434/v1` in the app settings. Inside the container, `localhost` is the container itself, so Compose sets `LLM_LOCALHOST_ALIAS=host.docker.internal` and the backend calls the host instead.
+
 ### Option 2: Manual local setup
 
 Requirements:
@@ -180,6 +192,7 @@ Behavior notes:
 - The backend receives `base_url`, `model`, and optional `api_key` on each request.
 - The model picker calls `GET /api/v1/models?base_url=...`, a thin backend proxy to the provider's OpenAI-compatible `/models` endpoint, so the list always reflects what's currently available (e.g. OpenRouter's live catalog).
 - Ollama mode expects a compatible local endpoint at `http://localhost:11434/v1`.
+- The backend only calls base URLs from `LLM_ALLOWED_BASE_URLS`. Add your own OpenAI-compatible endpoint there to use it.
 
 For backend runtime configuration, API details, and developer notes, see `backend/README.md`.
 
@@ -220,4 +233,4 @@ npm run build
 
 ## License
 
-MIT © 2026 — see [LICENSE](LICENSE) for full terms.
+MIT, see [LICENSE](LICENSE).
