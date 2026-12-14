@@ -53,3 +53,26 @@ def test_list_models_returns_bad_gateway_on_provider_error(mocker) -> None:
         )
 
     assert response.status_code == 502
+
+
+def test_list_models_rejects_url_outside_allowlist() -> None:
+    with make_client() as client:
+        response = client.get(
+            "/api/v1/models", params={"base_url": "http://169.254.169.254/latest"}
+        )
+
+    assert response.status_code == 400
+
+
+def test_list_models_error_does_not_echo_provider_text(mocker) -> None:
+    mocker.patch.object(
+        models_module.LlmClient,
+        "list_models",
+        mocker.AsyncMock(side_effect=httpx.ConnectError("refused by 10.1.2.3")),
+    )
+
+    with make_client() as client:
+        response = client.get("/api/v1/models", params={"base_url": "https://openrouter.ai/api/v1"})
+
+    assert response.status_code == 502
+    assert "10.1.2.3" not in response.json()["detail"]
