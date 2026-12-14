@@ -35,3 +35,6 @@ backend/*.egg-info/
 
 .DS_Store
 Thumbs.db
+
+# TypeScript incremental build cache
+*.tsbuildinfo
